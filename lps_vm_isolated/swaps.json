@@ -1,0 +1,48 @@
+[
+  {
+    "id": "S1767588816156",
+    "event_id": 30829,
+    "event": "Democratic Presidential Nominee 2028",
+    "market": "Will Phil Murphy win the 2028 Democratic presidential nomination?",
+    "token": "81633484456710374417231462107666791993850637546563366185897100962157481970040",
+    "side": "YES",
+    "notional": 10000.0,
+    "posted_margin": 200.0,
+    "margin_balance": 200.0,
+    "entry_p": 0.0055,
+    "last_p": 0.0055,
+    "duration": "60 minutes",
+    "expiry": 1767592416.1457024,
+    "status": "CLOSED",
+    "reason": "TIME_EXPIRED (60 minutes) [REALIZED]",
+    "close_p": 0.0055,
+    "last_price_ts": 0.0,
+    "price_status": "LIVE",
+    "stale_count": 0,
+    "ticks": []
+  },
+  {
+    "id": "S1767592866633",
+    "event_id": 30829,
+    "event": "Democratic Presidential Nominee 2028",
+    "market": "Will Oprah Winfrey win the 2028 Democratic presidential nomination?",
+    "token": "2213957649161627793381994368131485505647723208738124952452819345058597751695",
+    "side": "YES",
+    "notional": 10000.0,
+    "posted_margin": 200.0,
+    "margin_balance": 200.0,
+    "entry_p": 0.0045,
+    "last_p": 0.0045,
+    "duration": "60 minutes",
+    "expiry": 1767596466.6263409,
+    "status": "OPEN",
+    "reason": "",
+    "close_p": null,
+    "last_price_ts": 0.0,
+    "price_status": "LIVE",
+    "stale_count": 0,
+    "ticks": [
+      0.0045
+    ]
+  }
+]

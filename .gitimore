@@ -1,0 +1,15 @@
+# venv
+.venv/
+venv/
+
+# streamlit
+.streamlit/
+
+# local state
+lps_vm_isolated/
+*.json
+
+# python
+__pycache__/
+*.pyc
+.DS_Store

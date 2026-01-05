@@ -1,0 +1,42 @@
+[
+  {
+    "id": "S1767587953886",
+    "event_id": 23656,
+    "event": "Super Bowl Champion 2026",
+    "market": "Will the Tampa Bay Buccaneers win Super Bowl 2026?",
+    "token": "62968346286142622065914202538260126086182432346177314381707521103004883199988",
+    "side": "LONG",
+    "notional": 10000.0,
+    "im_pct": 2.0,
+    "margin": 200.0,
+    "entry_p": 0.0005,
+    "created": 1767587953.8869112,
+    "duration": "60 minutes",
+    "seconds": 3600,
+    "expiry": 1767591553.868621,
+    "status": "OPEN",
+    "close_p": null,
+    "pnl": 0.0,
+    "reason": ""
+  },
+  {
+    "id": "S1767588069109",
+    "event_id": 22862,
+    "event": "How much revenue will the U.S. raise from tariffs in 2025?",
+    "market": "Will the U.S. collect between $500b and $1t in revenue in 2025?",
+    "token": "14642427631762357507939608294887050551300827907746951519205602696553287464979",
+    "side": "LONG",
+    "notional": 10000.0,
+    "im_pct": 2.0,
+    "margin": 200.0,
+    "entry_p": 0.0025,
+    "created": 1767588069.109632,
+    "duration": "60 minutes",
+    "seconds": 3600,
+    "expiry": 1767591669.0494819,
+    "status": "OPEN",
+    "close_p": null,
+    "pnl": 0.0,
+    "reason": ""
+  }
+]
