@@ -373,7 +373,7 @@ def close_swap(s: Swap, reason: str, p_close: float, status: str) -> None:
 # ============================================================
 # STREAMLIT UI
 # ============================================================
-st.set_page_config(layout="wide", page_title="Verslan LPS (Revised)")
+st.set_page_config(layout="wide", page_title="Verslan LPS ")
 
 with st.sidebar:
     st.subheader("Performance / Limits")
