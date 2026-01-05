@@ -9,7 +9,7 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 # ============================================================
-# CONFIG (Cloud-friendly defaults)
+# CONFIG
 # ============================================================
 GAMMA = "https://gamma-api.polymarket.com"
 CLOB  = "https://clob.polymarket.com"
@@ -19,25 +19,28 @@ DATA_DIR = "lps_vm_isolated"
 START_CASH = 100_000.0
 MIN_IM_PCT = 2.0
 
-# Liquidation: if 95% of posted margin is used => remaining <= 5%
+# Liquidation: if equity <= 5% of posted (i.e. 95% used)
 LIQ_USED = 0.95
 LIQ_REMAIN = 1.0 - LIQ_USED  # 0.05
 
-# Streamlit Cloud: keep refresh modest (3–8 sec). Make it user-configurable in sidebar.
-DEFAULT_REFRESH_MS = 5000
+# Your requirement:
+PAGES = 10
+PAGE_SIZE = 25
+DISCOVERY_COUNT = PAGES * PAGE_SIZE  # 250
 
-# Hard limits for speed + avoid rate limiting
-DEFAULT_PAGES = 2                  # 2 pages = up to 400 markets scanned
-DEFAULT_MARKETS_PER_EVENT = 20     # only keep top N markets under each event (by liquidity/vol)
-DEFAULT_TOP_EVENTS = 10            # only show top 10 events by agg volume/liquidity
-DEFAULT_MAX_OPEN_SWAPS = 30
+# Filter requirement:
+MIN_YES_PROB = 0.10  # 10%
+
+# Data usage controls:
+DISCOVERY_TTL_SEC = 900  # 15 minutes cache
+DEFAULT_REFRESH_MS = 7000  # light on data; you can change in sidebar
 
 # Price fetching limits
 MAX_WORKERS = 6
-MID_TIMEOUT = 5
+MID_TIMEOUT = 6
 RETRY_ON_FAIL = 1
 
-# Duration options (month=30 days deterministic)
+# Duration options (month = 30 days deterministic)
 DURATION_OPTIONS: Dict[str, int] = {
     "15 minutes": 15 * 60,
     "30 minutes": 30 * 60,
@@ -58,6 +61,7 @@ DURATION_OPTIONS: Dict[str, int] = {
     "6 months": 180 * 86400,
 }
 DEFAULT_DURATION = "60 minutes"
+MAX_OPEN_SWAPS = 30
 
 # ============================================================
 # HELPERS
@@ -107,20 +111,16 @@ def fmt_ts(ts: float) -> str:
         return ""
 
 def normalize_prob(x: Optional[float]) -> Optional[float]:
-    """Normalize any incoming representation into a probability in [0,1]."""
     if x is None:
         return None
     try:
         v = float(x)
     except Exception:
         return None
-    # already probability
     if 0 <= v <= 1:
         return v
-    # percent form
     if 1 < v <= 100:
         return v / 100.0
-    # bps form
     if 100 < v <= 10000:
         return v / 10000.0
     return None
@@ -129,12 +129,12 @@ def normalize_prob(x: Optional[float]) -> Optional[float]:
 # HTTP SESSION
 # ============================================================
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "Verslan-LPS-Demo/1.0"})
+SESSION.headers.update({"User-Agent": "Verslan-LPS/1.0"})
 
 # ============================================================
-# POLYMARKET API
+# POLYMARKET API (Gamma + CLOB)
 # ============================================================
-def fetch_markets(limit: int = 200, offset: int = 0) -> List[Dict[str, Any]]:
+def fetch_markets(limit: int, offset: int) -> List[Dict[str, Any]]:
     r = SESSION.get(
         f"{GAMMA}/markets",
         params={"active": "true", "closed": "false", "limit": limit, "offset": offset},
@@ -144,16 +144,16 @@ def fetch_markets(limit: int = 200, offset: int = 0) -> List[Dict[str, Any]]:
     j = r.json()
     return j if isinstance(j, list) else []
 
-def fetch_pages(pages: int = 2, size: int = 200) -> List[Dict[str, Any]]:
+def fetch_pages_fixed(pages: int, page_size: int) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
-    off = 0
+    offset = 0
     for _ in range(pages):
-        page = fetch_markets(size, off)
+        page = fetch_markets(page_size, offset)
         if not page:
             break
         out.extend(page)
-        off += size
-        if len(page) < size:
+        offset += page_size
+        if len(page) < page_size:
             break
     return out
 
@@ -264,8 +264,8 @@ class Swap:
     side: str
     notional: float
 
-    posted_margin: float      # IM+VM total posted
-    margin_balance: float     # equity inside position (posted + MTM)
+    posted_margin: float      # IM+VM total
+    margin_balance: float     # equity inside pos
 
     entry_p: float
     last_p: float
@@ -281,7 +281,7 @@ class Swap:
     price_status: str = "LIVE"
     stale_count: int = 0
 
-    ticks: List[float] = field(default_factory=list)  # last 10 changed ticks (0..1)
+    ticks: List[float] = field(default_factory=list)  # last 10 changed prices (0..1)
 
     def pnl(self) -> float:
         return self.margin_balance - self.posted_margin
@@ -312,7 +312,6 @@ def load_swaps() -> List[Swap]:
     out: List[Swap] = []
     if not isinstance(raw, list):
         return out
-
     allowed = set(Swap.__dataclass_fields__.keys())
     for s in raw:
         if not isinstance(s, dict):
@@ -335,10 +334,9 @@ def save_swaps(swaps: List[Swap]) -> None:
 # ENGINE
 # ============================================================
 def liq_threshold(s: Swap) -> float:
-    return LIQ_REMAIN * s.posted_margin  # 5% remaining
+    return LIQ_REMAIN * s.posted_margin  # 5% of posted
 
 def equity_ratio(s: Swap) -> float:
-    # equity / posted (1.0 = full margin intact)
     if s.posted_margin <= 0:
         return 0.0
     return s.margin_balance / s.posted_margin
@@ -371,123 +369,110 @@ def close_swap(s: Swap, reason: str, p_close: float, status: str) -> None:
     s.close_p = p_close
 
 # ============================================================
-# STREAMLIT UI
+# STREAMLIT
 # ============================================================
-st.set_page_config(layout="wide", page_title="Verslan LPS ")
+st.set_page_config(layout="wide", page_title="Verslan Linear Probability Swaps")
 
 with st.sidebar:
-    st.subheader("Performance / Limits")
+    st.subheader("Data & Refresh (light)")
+    refresh_ms = st.slider("Refresh (ms)", 5000, 20000, DEFAULT_REFRESH_MS, step=1000)
+    manual = st.button("Refresh now")
 
-    refresh_ms = st.slider("Refresh (ms)", 3000, 15000, DEFAULT_REFRESH_MS, step=1000)
-    pages = st.slider("Market pages to scan (200 each)", 1, 6, DEFAULT_PAGES)
-    top_events_n = st.slider("Top events to show", 5, 15, DEFAULT_TOP_EVENTS)
-    markets_per_event = st.slider("Markets kept per event", 5, 40, DEFAULT_MARKETS_PER_EVENT)
-
-    st.caption("Lower = faster + fewer API calls (better for Streamlit Cloud).")
-
-    manual = st.button("Refresh Now")
-
-# Autorefresh (only if user wants it)
-_ = st_autorefresh(interval=refresh_ms, key="lps_refresh_revised")
+# Autorefresh
+_ = st_autorefresh(interval=refresh_ms, key="lps_auto_refresh")
 
 acct = load_account()
 swaps = load_swaps()
 
-st.title("Verslan LPS — Revised (Limited Live Markets + Better Refresh)")
+st.title("Verslan Linear Probability Swaps")
+st.caption(f"Discovery: {PAGES} pages × {PAGE_SIZE} markets (= {DISCOVERY_COUNT}) | Filter: YES ≥ 10% | Ranked by Vol24h")
 
 # ============================================================
-# SNAPSHOT: only top events + limited markets per event
-# cache_data avoids refetching markets on every rerun; TTL controls frequency
+# DISCOVERY: 10 pages × 25 markets, filter YES>=10%, rank by vol/liquidity
+# Cached for 15 minutes so it doesn't eat data.
 # ============================================================
-@st.cache_data(ttl=120)
-def snapshot_top_events(pages: int, top_events_n: int, markets_per_event: int) -> Tuple[List[Tuple[int, Dict[str, Any]]], Dict[int, Dict[str, Any]]]:
-    mkts = fetch_pages(pages=pages, size=200)
+@st.cache_data(ttl=DISCOVERY_TTL_SEC)
+def discover_top_markets_fixed() -> Tuple[pd.DataFrame, Dict[int, Dict[str, Any]]]:
+    mkts = fetch_pages_fixed(pages=PAGES, page_size=PAGE_SIZE)
 
-    # Aggregate by event
-    agg: Dict[int, Dict[str, Any]] = {}
+    rows = []
+    event_ids = set()
+
     for m in mkts:
-        eid = get_event_id(m)
-        if not eid:
+        p_yes = normalize_prob(gamma_yes(m))  # cheap (inside market object)
+        if p_yes is None or p_yes < MIN_YES_PROB:
             continue
 
-        agg.setdefault(eid, {"v": 0.0, "l": 0.0, "m": []})
-        agg[eid]["v"] += safe_float(m.get("volume24hr"), 0.0)
-        agg[eid]["l"] += safe_float(m.get("liquidityNum"), 0.0)
-        agg[eid]["m"].append(m)
+        eid = get_event_id(m)
+        if eid:
+            event_ids.add(eid)
 
-    # take top events
-    top = sorted(agg.items(), key=lambda x: (x[1]["v"], x[1]["l"]), reverse=True)[:top_events_n]
+        rows.append({
+            "MarketID": m.get("id"),
+            "EventID": eid,
+            "Question": str(m.get("question") or ""),
+            "YES": p_yes,  # 0..1
+            "YES%": round(p_yes * 100.0, 2),
+            "Vol24h": safe_float(m.get("volume24hr"), 0.0),
+            "Liquidity": safe_float(m.get("liquidityNum"), 0.0),
+            "YES_Token": yes_token(m),
+        })
 
-    # within each event, keep only top N markets (liquidity/volume)
-    for eid, blob in top:
-        blob["m"] = sorted(blob["m"], key=lambda m: (safe_float(m.get("liquidityNum"), 0.0), safe_float(m.get("volume24hr"), 0.0)), reverse=True)[:markets_per_event]
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df, {}
 
-    eids = [eid for eid, _ in top]
-    meta = fetch_events(eids)
-    return top, meta
+    df = df.sort_values(["Vol24h", "Liquidity"], ascending=[False, False]).reset_index(drop=True)
+    meta = fetch_events(sorted(event_ids)) if event_ids else {}
+    return df, meta
 
 try:
-    top, meta = snapshot_top_events(pages, top_events_n, markets_per_event)
+    df_markets, ev_meta = discover_top_markets_fixed()
 except Exception as e:
-    st.error(f"Polymarket snapshot fetch failed: {e}")
+    st.error(f"Discovery failed: {e}")
     st.stop()
 
-agg_map = dict(top)
-
-events = []
-for eid, _ in top:
-    title = (meta.get(eid, {}) or {}).get("title") or f"Event {eid}"
-    events.append((eid, title))
+if df_markets.empty:
+    st.warning("No markets found with YES probability ≥ 10% in the scanned 250 markets. Increase scan or wait.")
+    st.stop()
 
 # ============================================================
-# LAYOUT
+# MARKET SELECTION (Top markets list)
 # ============================================================
-colL, colM, colR = st.columns([1.2, 1.0, 1.2])
+left, right = st.columns([1.15, 1.0])
 
-with colL:
-    st.subheader("Probability Index (P)")
+with left:
+    st.subheader("Top Markets (Vol24h, YES ≥ 10%)")
+    show_n = st.slider("Show rows", 20, min(200, len(df_markets)), min(100, len(df_markets)), step=10)
+    st.dataframe(df_markets.head(show_n)[["Question", "YES%", "Vol24h", "Liquidity", "EventID"]], use_container_width=True, height=420)
 
-    eid, etitle = st.selectbox("Underlying Event", events, format_func=lambda x: f"{x[1]} (ID {x[0]})")
-    markets = agg_map[eid]["m"]
+    st.subheader("Select market to trade")
+    sel_idx = st.selectbox(
+        "Market",
+        df_markets.index.tolist()[:min(len(df_markets), 200)],
+        format_func=lambda i: f"{df_markets.loc[i,'YES%']:.2f}% YES | {df_markets.loc[i,'Question'][:90]}"
+    )
+    sel = df_markets.loc[sel_idx]
+    token_sel = sel["YES_Token"]
 
-    # choose reference market (most liquid)
-    ref = max(markets, key=lambda m: safe_float(m.get("liquidityNum"), 0.0))
-    ref_q = str(ref.get("question") or "Market")
-    token_sel = yes_token(ref)
-
-    # fetch probability for selected reference market
-    p_mid = normalize_prob(midpoint(token_sel))
+    # Live price for selected market: CLOB midpoint, fallback to Gamma YES
+    p_live = normalize_prob(midpoint(token_sel))
     src = "CLOB_MIDPOINT"
-    if p_mid is None:
-        p_mid = normalize_prob(gamma_yes(ref))
-        src = "GAMMA_YES_PRICE"
-    if p_mid is None:
-        p_mid = 0.5
-        src = "FALLBACK_0.5 (selected only)"
+    if p_live is None:
+        p_live = float(sel["YES"])
+        src = "GAMMA_YES_PRICE (cached discovery)"
 
-    st.metric("Current Probability (YES)", f"{p_mid*100:.2f}%")
-    st.caption(f"Reference Market: **{ref_q}** | Source: `{src}`")
-    st.caption(f"YES token: `{token_sel}`")
-
-with colM:
-    st.subheader("Top liquid events (limited)")
-    df_events = pd.DataFrame([{
-        "EventID": int(eid_),
-        "Title": (meta.get(eid_, {}) or {}).get("title") or f"Event {eid_}",
-        "AggVol24h": round(blob["v"], 2),
-        "AggLiq": round(blob["l"], 2)
-    } for eid_, blob in top])
-    st.dataframe(df_events[["EventID","Title"]], use_container_width=True, height=340)
+    st.metric("Current YES Probability", f"{p_live*100:.2f}%")
+    title = ""
+    if pd.notna(sel["EventID"]):
+        title = (ev_meta.get(int(sel["EventID"]), {}) or {}).get("title") or ""
+    st.caption(f"Event: {title[:120] if title else '(unknown)'} | Source: `{src}` | YES token: `{token_sel}`")
 
 # ============================================================
-# PRICE FETCH: only tokens that matter (open swaps + selected market)
+# PRICE FETCH ONLY FOR OPEN SWAPS (light)
 # ============================================================
 ts_now = time.time()
 open_swaps = [s for s in swaps if s.status == "OPEN"]
-
-# cap open swaps for demo sanity
-if len(open_swaps) > DEFAULT_MAX_OPEN_SWAPS:
-    st.warning(f"Open swaps exceed {DEFAULT_MAX_OPEN_SWAPS}. Consider closing some to reduce load.")
 
 tokens_needed = set()
 if token_sel:
@@ -500,14 +485,13 @@ tokens_needed = sorted(tokens_needed)
 price_map: Dict[str, Optional[float]] = {}
 
 def fetch_one(tok: str) -> Tuple[str, Optional[float]]:
-    px = normalize_prob(midpoint(tok))
-    return tok, px
+    return tok, normalize_prob(midpoint(tok))
 
 if tokens_needed:
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        futures = [ex.submit(fetch_one, t) for t in tokens_needed]
-        for fut in as_completed(futures):
-            tok, px = fut.result()
+        futs = [ex.submit(fetch_one, t) for t in tokens_needed]
+        for f in as_completed(futs):
+            tok, px = f.result()
             price_map[tok] = px
 
 # ============================================================
@@ -515,7 +499,6 @@ if tokens_needed:
 # ============================================================
 changed = False
 
-# pull event meta for open swaps (settlement)
 open_eids = sorted({s.event_id for s in swaps if s.status == "OPEN"})
 open_meta = fetch_events(open_eids) if open_eids else {}
 
@@ -523,7 +506,6 @@ for s in swaps:
     if s.status != "OPEN":
         continue
 
-    # resolved?
     em = open_meta.get(s.event_id, {})
     if em and is_event_resolved(em):
         pf = resolved_price(em)
@@ -533,7 +515,6 @@ for s in swaps:
             changed = True
             continue
 
-    # time expiry?
     if ts_now >= s.expiry:
         px = price_map.get(s.token) if s.token else None
         p_close = px if px is not None else s.last_p
@@ -541,25 +522,23 @@ for s in swaps:
         changed = True
         continue
 
-    # live MTM price
     px = price_map.get(s.token) if s.token else None
     if px is None:
         s.price_status = "STALE"
         s.stale_count += 1
-        continue  # no fake MTM
+        continue
+
     s.price_status = "LIVE"
     s.last_price_ts = ts_now
-
     apply_mtm(s, px)
 
-    # liquidation check
     if should_liquidate(s):
         close_swap(s, f"LIQUIDATED (<= {LIQ_REMAIN*100:.0f}% remaining)", s.last_p, status="LIQUIDATED")
         changed = True
 
-# realize cash once when leaving OPEN
+# realize cash once for newly closed/settled/liquidated
 for s in swaps:
-    if s.status in {"CLOSED","SETTLED","LIQUIDATED"} and s.reason and not s.reason.endswith("[REALIZED]"):
+    if s.status in {"CLOSED", "SETTLED", "LIQUIDATED"} and s.reason and not s.reason.endswith("[REALIZED]"):
         acct.cash += s.margin_balance
         s.reason = s.reason + " [REALIZED]"
         changed = True
@@ -575,65 +554,69 @@ posted_open = sum(s.posted_margin for s in swaps if s.status == "OPEN")
 balance_open = sum(s.margin_balance for s in swaps if s.status == "OPEN")
 unreal_open  = sum(s.pnl() for s in swaps if s.status == "OPEN")
 
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Cash (Free)", f"${acct.cash:,.2f}")
-c2.metric("IM+VM Locked (OPEN)", f"${posted_open:,.2f}")
-c3.metric("Equity in OPEN swaps", f"${balance_open:,.2f}", f"Unreal: {unreal_open:+,.2f}")
-c4.metric("Total Equity", f"${(acct.cash + balance_open):,.2f}")
+a, b, c, d = st.columns(4)
+a.metric("Cash (Free)", f"${acct.cash:,.2f}")
+b.metric("IM+VM Locked (OPEN)", f"${posted_open:,.2f}")
+c.metric("Equity in OPEN swaps", f"${balance_open:,.2f}", f"Unreal: {unreal_open:+,.2f}")
+d.metric("Total Equity", f"${(acct.cash + balance_open):,.2f}")
 
 st.divider()
 
 # ============================================================
-# TRADE + VM
+# TRADE + VM + TERMINAL
 # ============================================================
-trade_col, vm_col = st.columns([1, 1])
+with right:
+    st.subheader("Trade")
 
-with trade_col:
-    st.subheader("Open New Swap")
+    # Determine event fields for swap record
+    event_id = int(sel["EventID"]) if pd.notna(sel["EventID"]) else 0
+    event_title = ""
+    if event_id and event_id in ev_meta:
+        event_title = str((ev_meta.get(event_id, {}) or {}).get("title") or "")
 
-    if len([s for s in swaps if s.status == "OPEN"]) >= DEFAULT_MAX_OPEN_SWAPS:
-        st.warning(f"Demo limit: {DEFAULT_MAX_OPEN_SWAPS} open swaps. Close some first.")
-    else:
-        side = st.radio("Trade Side", ["YES", "NO"], horizontal=True)
-        notional = st.number_input("Notional", min_value=100.0, value=10_000.0, step=100.0)
-        im_pct = st.number_input("Initial Margin % (min 2%)", min_value=MIN_IM_PCT, max_value=100.0, value=MIN_IM_PCT, step=1.0)
+    side = st.radio("Side", ["YES", "NO"], horizontal=True)
+    notional = st.number_input("Notional", min_value=100.0, value=10_000.0, step=100.0)
+    im_pct = st.number_input("Initial Margin % (min 2%)", min_value=MIN_IM_PCT, max_value=100.0, value=MIN_IM_PCT, step=1.0)
 
-        dur = st.selectbox("Duration", list(DURATION_OPTIONS.keys()),
-                           index=list(DURATION_OPTIONS.keys()).index(DEFAULT_DURATION))
-        expiry = time.time() + int(DURATION_OPTIONS[dur])
+    dur = st.selectbox("Duration", list(DURATION_OPTIONS.keys()),
+                       index=list(DURATION_OPTIONS.keys()).index(DEFAULT_DURATION))
+    expiry = time.time() + int(DURATION_OPTIONS[dur])
 
-        posted = notional * (im_pct / 100.0)
-        st.info(f"Required IM: **${posted:,.2f}** | Entry P: **{p_mid*100:.2f}%** | Expiry: {fmt_ts(expiry)}")
+    required = notional * (im_pct / 100.0)
+    st.info(f"Required IM: **${required:,.2f}** | Entry P: **{p_live*100:.2f}%** | Expiry: {fmt_ts(expiry)}")
 
-        if st.button("EXECUTE SWAP", type="primary"):
-            if acct.cash < posted:
-                st.error("Insufficient cash to post IM.")
-            else:
-                acct.cash -= posted
-                sid = f"S{int(time.time()*1000)}"
-                s = Swap(
-                    id=sid,
-                    event_id=int(eid),
-                    event=str(etitle),
-                    market=str(ref_q),
-                    token=token_sel,
-                    side=side,
-                    notional=float(notional),
-                    posted_margin=float(posted),
-                    margin_balance=float(posted),
-                    entry_p=float(p_mid),
-                    last_p=float(p_mid),
-                    duration=str(dur),
-                    expiry=float(expiry),
-                )
-                s.ticks = [s.entry_p]
-                swaps.append(s)
-                save_account(acct)
-                save_swaps(swaps)
-                st.success(f"Opened {sid}")
-                st.rerun()
+    if st.button("EXECUTE SWAP", type="primary"):
+        open_count = sum(1 for s in swaps if s.status == "OPEN")
+        if open_count >= MAX_OPEN_SWAPS:
+            st.error(f"Demo limit reached: {MAX_OPEN_SWAPS} open swaps. Close some first.")
+        elif acct.cash < required:
+            st.error("Insufficient cash to post IM.")
+        else:
+            acct.cash -= required
+            sid = f"S{int(time.time()*1000)}"
+            s = Swap(
+                id=sid,
+                event_id=event_id,
+                event=event_title or "Event",
+                market=str(sel["Question"]),
+                token=str(token_sel) if token_sel else None,
+                side=side,
+                notional=float(notional),
+                posted_margin=float(required),
+                margin_balance=float(required),
+                entry_p=float(p_live),
+                last_p=float(p_live),
+                duration=str(dur),
+                expiry=float(expiry),
+                ticks=[float(p_live)],
+            )
+            swaps.append(s)
+            save_account(acct)
+            save_swaps(swaps)
+            st.success(f"Opened {sid}")
+            st.rerun()
 
-with vm_col:
+    st.divider()
     st.subheader("Add VM (top-up anytime)")
     open_sw = [s for s in swaps if s.status == "OPEN"]
     if not open_sw:
@@ -642,7 +625,7 @@ with vm_col:
         pick = st.selectbox(
             "Select OPEN swap",
             options=open_sw,
-            format_func=lambda s: f"{s.id} | {s.event[:45]} | {s.side} | Equity ${s.margin_balance:,.2f} | Liq@ ${liq_threshold(s):,.2f}"
+            format_func=lambda s: f"{s.id} | {s.market[:55]} | {s.side} | Equity ${s.margin_balance:,.2f} | Liq@ ${liq_threshold(s):,.2f}"
         )
         add_amt = st.number_input("VM amount", min_value=0.0, value=500.0, step=100.0)
         if st.button("ADD VM NOW"):
@@ -659,85 +642,71 @@ with vm_col:
                 st.success("VM added.")
                 st.rerun()
 
-st.divider()
-
-# ============================================================
-# TRADE TERMINAL (Live P&L Visible)
-# ============================================================
-with colR:
-    st.subheader("LPS Trade Terminal (LIVE)")
-
+    st.divider()
+    st.subheader("Trade Terminal (Live P&L)")
     open_sw = [s for s in swaps if s.status == "OPEN"]
     if not open_sw:
-        st.caption("No OPEN positions. Execute a swap to see Live P&L here.")
+        st.caption("Open a swap to see live MTM here.")
     else:
-        term_swap = st.selectbox(
+        t = st.selectbox(
             "Select Position",
             options=open_sw,
-            format_func=lambda s: f"{s.id} | {s.event[:55]} | {s.side} | P={s.last_p*100:.2f}% | {s.price_status}"
+            format_func=lambda s: f"{s.id} | {s.market[:60]} | {s.side} | P={s.last_p*100:.2f}% | {s.price_status}"
         )
 
-        p_now = term_swap.last_p
-        dp = (p_now - term_swap.entry_p) if term_swap.side == "YES" else (term_swap.entry_p - p_now)
+        p_now = t.last_p
+        dp = (p_now - t.entry_p) if t.side == "YES" else (t.entry_p - p_now)
         dp_pts = dp * 100.0
 
-        mtm_pnl = term_swap.pnl()
-        im_vm = term_swap.posted_margin
-        equity = term_swap.margin_balance
-
-        liq_thr = liq_threshold(term_swap)
+        mtm_pnl = t.pnl()
+        equity = t.margin_balance
+        liq_thr = liq_threshold(t)
         loss_until_liq = max(equity - liq_thr, 0.0)
 
-        st.markdown(f"### POSITION OPEN: **{term_swap.side}**")
-        st.write(f"**{term_swap.event[:80]}**")
-        st.caption(f"Entry P: {term_swap.entry_p*100:.2f}% | Notional: ${term_swap.notional:,.2f} | Expiry: {fmt_ts(term_swap.expiry)}")
+        x1, x2 = st.columns(2)
+        x1.metric("ΔP (pts)", f"{dp_pts:+.4f}")
+        x2.metric("MTM P&L", f"${mtm_pnl:,.2f}")
 
-        a, b = st.columns(2)
-        a.metric("Probability Difference (ΔP)", f"{dp_pts:+.4f} pts")
-        b.metric("Mark-to-Market P&L", f"${mtm_pnl:,.2f}")
+        y1, y2 = st.columns(2)
+        y1.metric("Posted (IM+VM)", f"${t.posted_margin:,.2f}")
+        y2.metric("Equity", f"${equity:,.2f}")
 
-        c, d = st.columns(2)
-        c.metric("IM+VM Locked", f"${im_vm:,.2f}")
-        d.metric("Current Equity (IM+VM + P&L)", f"${equity:,.2f}")
+        z1, z2 = st.columns(2)
+        z1.metric("Liq threshold (5%)", f"${liq_thr:,.2f}")
+        z2.metric("Loss until liq", f"${loss_until_liq:,.2f}")
 
-        e, f = st.columns(2)
-        e.metric("Liquidation Threshold (5% remaining)", f"${liq_thr:,.2f}")
-        f.metric("Loss until Liquidation", f"${loss_until_liq:,.2f}")
+        st.caption(f"Price status: `{t.price_status}` | Stale count: {t.stale_count} | Last price time: {fmt_ts(t.last_price_ts) if t.last_price_ts else ''}")
 
-        st.caption(f"Price status: `{term_swap.price_status}` | Stale count: {term_swap.stale_count}")
-
-        st.write("---")
-        st.markdown("**Recent Probability (%) ticks (latest at bottom)**")
-        ticks = term_swap.ticks[-10:] if term_swap.ticks else []
-        if len(ticks) <= 1:
-            st.caption("Not enough ticks yet (price hasn’t changed).")
+        st.markdown("**Last probability ticks (%)**")
+        if len(t.ticks) <= 1:
+            st.caption("No probability change observed yet.")
         else:
-            for i, v in enumerate(ticks, start=1):
-                st.write(f"{i:03d}: {v*100:.2f}%")
+            for i, v in enumerate(t.ticks[-10:], start=1):
+                st.write(f"{i:02d}: {v*100:.2f}%")
 
-        if st.button("Close Position (Settle P&L)"):
-            close_swap(term_swap, "MANUAL_CLOSE", term_swap.last_p, status="CLOSED")
-            acct.cash += term_swap.margin_balance
-            term_swap.reason = term_swap.reason + " [REALIZED]"
+        if st.button("Close Position (Realize)"):
+            close_swap(t, "MANUAL_CLOSE", t.last_p, status="CLOSED")
+            acct.cash += t.margin_balance
+            t.reason = t.reason + " [REALIZED]"
             save_account(acct)
             save_swaps(swaps)
-            st.success("Position closed and equity released to cash.")
+            st.success("Closed and released equity to cash.")
             st.rerun()
 
 # ============================================================
-# SWAPS TABLE (Improved: ΔP pts + Equity% + Liq@ + Status)
+# SWAPS TABLE
 # ============================================================
+st.divider()
 st.subheader("All Swaps")
 
 rows = []
 for s in swaps:
-    # ΔP points from entry (for the side)
     dp = (s.last_p - s.entry_p) if s.side == "YES" else (s.entry_p - s.last_p)
     dp_pts = dp * 100.0
 
     rows.append({
         "ID": s.id,
-        "Event": s.event,
+        "Market": s.market,
         "Side": s.side,
         "Notional": round(s.notional, 2),
         "EntryP(%)": round(s.entry_p * 100, 3),
@@ -749,8 +718,6 @@ for s in swaps:
         "UnrealPnL": round(s.pnl(), 2) if s.status == "OPEN" else "",
         "Liq@ (5%)": round(liq_threshold(s), 2),
         "PriceStatus": s.price_status,
-        "LastPriceTime": fmt_ts(s.last_price_ts) if s.last_price_ts else "",
-        "StaleCount": s.stale_count,
         "Expiry": fmt_ts(s.expiry),
         "Status": s.status,
         "Reason": s.reason,
@@ -759,7 +726,6 @@ for s in swaps:
 st.dataframe(pd.DataFrame(rows), use_container_width=True, height=560)
 
 st.caption(
-    "Revised for Streamlit Cloud: limited event/market scan + cached snapshots + "
-    "only fetches prices for selected reference market and OPEN swaps. "
-    "If a swap’s price is STALE, MTM is skipped (no fake marks)."
+    "Data usage is controlled: discovery scans only 250 markets and is cached for 15 minutes. "
+    "Live refresh fetches only midpoints for selected market + open swaps."
 )
